@@ -38,6 +38,11 @@ static retro_audio_sample_batch_t audioCallback;
 static retro_input_poll_t inputPollCallback;
 static retro_input_state_t inputCallback;
 static retro_log_printf_t logCallback;
+static retro_perf_get_time_usec_t frontendGetTimeUsec;
+static struct mLogger* previousLogger;
+static time_t sioWarningSecond;
+static unsigned sioWarningsLogged;
+#define SP_SIO_WARNINGS_PER_SECOND 8
 
 /* Each manager stays at a fixed address while its link drivers are alive. */
 static struct sp_manager managers[2];
@@ -104,6 +109,39 @@ static void _spLogLine(const char* line) {
 	}
 }
 
+static void _spCoreLog(struct mLogger* logger, int category, enum mLogLevel level,
+                       const char* format, va_list args) {
+	UNUSED(logger);
+	if (!logCallback || level == mLOG_DEBUG || level == mLOG_STUB ||
+	    (level == mLOG_GAME_ERROR && category != _mLOG_CAT_GBA_SIO)) {
+		return;
+	}
+
+	enum retro_log_level frontendLevel = RETRO_LOG_INFO;
+	if (level == mLOG_ERROR || level == mLOG_FATAL) {
+		frontendLevel = RETRO_LOG_ERROR;
+	} else if (level == mLOG_WARN || level == mLOG_GAME_ERROR) {
+		frontendLevel = RETRO_LOG_WARN;
+		if (category == _mLOG_CAT_GBA_SIO) {
+			time_t now = time(NULL);
+			if (now != (time_t) -1 && now != sioWarningSecond) {
+				sioWarningSecond = now;
+				sioWarningsLogged = 0;
+			}
+			if (sioWarningsLogged >= SP_SIO_WARNINGS_PER_SECOND) {
+				return;
+			}
+			++sioWarningsLogged;
+		}
+	}
+
+	char message[256];
+	vsnprintf(message, sizeof(message), format, args);
+	logCallback(frontendLevel, "[splitscreen] %s: %s\n", mLogCategoryName(category), message);
+}
+
+static struct mLogger coreLogger = { .log = _spCoreLog };
+
 /* ---- Core options (v2) ----
  * Sent as a full static table; the view-layout VALUE LIST is rebuilt whenever
  * the number of emulated sessions changes (views that cannot hold N players
@@ -137,6 +175,9 @@ static struct retro_core_option_v2_definition _optionDefs[] = {
 	{ "splitscreen_overlays", "Player outlines & badges", NULL,
 	  "Colored border and P-number tag on each player's screen (like the app).",
 	  NULL, NULL, { { NULL, NULL } }, "on" },
+	{ "splitscreen_debug_logging", "Debug logging (slow frames)", NULL,
+	  "Measure slow emulation frames. Set RetroArch's Core Logging Level to Debug to see the messages.",
+	  NULL, NULL, { { "off", "Off" }, { "on", "On" }, { NULL, NULL } }, "off" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
 
@@ -389,6 +430,11 @@ static void _readOptions(void) {
 		overlaysOpt = strcmp(var.value, "on") == 0;
 	}
 
+	var.key = "splitscreen_debug_logging";
+	var.value = NULL;
+	spGetTimeUsec = environCallback(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+	    var.value && strcmp(var.value, "on") == 0 ? frontendGetTimeUsec : NULL;
+
 	/* A persisted value may name a view the current session cannot show (e.g.
 	 * a saved quadrant layout after dropping to 2 players); fall back to Auto. */
 	if (!_layoutValidFor(sp->nPlayers ? sp->nPlayers : pendingPlayers, layoutOpt)) {
@@ -606,6 +652,8 @@ void retro_set_environment(retro_environment_t env) {
 				  "Four Swords link handshake assist; off|on" },
 				{ "splitscreen_overlays",
 				  "Player outlines & badges; on|off" },
+				{ "splitscreen_debug_logging",
+				  "Debug logging (slow frames); off|on" },
 				{ NULL, NULL },
 			};
 			environCallback(RETRO_ENVIRONMENT_SET_VARIABLES, vars);
@@ -685,20 +733,33 @@ void retro_init(void) {
 	} else {
 		logCallback = NULL;
 	}
-	spLogCallback = _spLogLine;
+	spLogCallback = logCallback;
+	previousLogger = mLogGetContext();
+	sioWarningSecond = 0;
+	sioWarningsLogged = 0;
+	mLogSetDefaultLogger(&coreLogger);
+
+	struct retro_perf_callback perf = {0};
+	spGetTimeUsec = NULL;
+	frontendGetTimeUsec = NULL;
+	if (logCallback && environCallback(RETRO_ENVIRONMENT_GET_PERF_INTERFACE, &perf)) {
+		frontendGetTimeUsec = perf.get_time_usec;
+	}
 
 	_clearContent();
 	vid.layout = SP_LAYOUT_AUTO;
 	vid.audio = SP_AUDIO_P1;
 	_initOptionDefs();
-
-	static struct mLogger logger; /* lives for the process: fine, global state allowed */
-	logger.log = 0;
-	(void) logger;
 }
 
 void retro_deinit(void) {
 	_clearContent();
+	mLogSetDefaultLogger(previousLogger);
+	previousLogger = NULL;
+	frontendGetTimeUsec = NULL;
+	spGetTimeUsec = NULL;
+	spLogCallback = NULL;
+	logCallback = NULL;
 }
 
 void retro_reset(void) {

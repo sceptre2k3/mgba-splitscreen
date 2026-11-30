@@ -38,7 +38,8 @@ CXX_GUARD_START
 extern const uint16_t spPlayerColors[SP_MAX_PLAYERS]; /* RGB565, app palette */
 
 /* Log sink wired by libretro.c (routes into the frontend's log callback). */
-extern void (*spLogCallback)(const char* line);
+extern retro_log_printf_t spLogCallback;
+extern retro_perf_get_time_usec_t spGetTimeUsec;
 
 /* Audio pacing: production per video frame is rate * frameCycles / frequency
  * (548.6 frames at the default 32768 Hz — the old fixed "533" was a
@@ -97,6 +98,7 @@ struct sp_manager {
 	bool fsSuppressed;         /* host FS-assist policy, re-applied on reset */
 	unsigned stallRun;         /* consecutive 0-step frames (stall watchdog) */
 	unsigned stepCapRun;       /* consecutive step-cap bailouts */
+	retro_time_t lastSlowFrameLog;
 	bool saveAccepted;         /* only a committed session can write saves */
 	/* Audio pacing + post-processing. EMA is seeded at load from the
 	 * rate-derived samples-per-frame (upstream-mGBA-style pacing); the flags

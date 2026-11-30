@@ -37,6 +37,8 @@ static void _spResetAudioPost(void); /* defined with the audio helpers */
 #define SP_MAX_STEPS 100000
 /* Fallback per-frame cycle budget for an unrecognized core (~280896 for GBA). */
 #define SP_FRAME_CYCLES_FALLBACK 280896
+#define SP_SLOW_FRAME_USEC 50000
+#define SP_SLOW_LOG_INTERVAL_USEC 1000000
 
 /* The lockstep callbacks recover the owning sp_player by casting the passed
  * &p->lockstepUser back to struct sp_player*, which is only valid when the
@@ -46,7 +48,8 @@ _Static_assert(offsetof(struct sp_player, lockstepUser) == 0,
 
 static void _spLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
-void (*spLogCallback)(const char* line) = NULL; /* wired by libretro.c */
+retro_log_printf_t spLogCallback = NULL;
+retro_perf_get_time_usec_t spGetTimeUsec = NULL;
 
 static void _spLog(const char* fmt, ...) {
 	char line[256];
@@ -55,7 +58,7 @@ static void _spLog(const char* fmt, ...) {
 	vsnprintf(line, sizeof(line), fmt, args);
 	va_end(args);
 	if (spLogCallback) {
-		spLogCallback(line);
+		spLogCallback(RETRO_LOG_INFO, "[splitscreen] %s\n", line);
 	}
 }
 
@@ -548,6 +551,7 @@ void sp_set_fs_assist(struct sp_manager* sp, bool on) {
 void sp_reset(struct sp_manager* sp) {
 	sp->stallRun = 0;
 	sp->stepCapRun = 0;
+	sp->lastSlowFrameLog = 0;
 	for (int i = 0; i < sp->nPlayers; ++i) {
 		sp->players[i].asleep = false;
 	}
@@ -580,6 +584,41 @@ void sp_reset(struct sp_manager* sp) {
 
 /* ---- Frame loop (port of the Rust cooperative stepping) ---- */
 
+static void _spLogSlowFrame(struct sp_manager* sp, retro_time_t elapsed, retro_time_t now,
+                            int32_t steps, int slowPlayer, retro_time_t slowStep,
+                            const uint32_t startCycles[SP_MAX_PLAYERS]) {
+	if (!spLogCallback || elapsed < SP_SLOW_FRAME_USEC ||
+	    (sp->lastSlowFrameLog && now - sp->lastSlowFrameLog < SP_SLOW_LOG_INTERVAL_USEC)) {
+		return;
+	}
+	sp->lastSlowFrameLog = now;
+
+	uint32_t cycles[SP_MAX_PLAYERS] = {0};
+	unsigned queued[SP_MAX_PLAYERS] = {0};
+	unsigned asleep = 0;
+	for (int i = 0; i < sp->nPlayers; ++i) {
+		struct sp_player* p = &sp->players[i];
+		cycles[i] = (uint32_t) mTimingCurrentTime(p->core->timing) - startCycles[i];
+		asleep |= (unsigned) p->asleep << i;
+		if (sp->linkAttached && p->driver.lockstepId) {
+			const struct GBASIOLockstepPlayer* link = TableLookup(&sp->coordinator.players, p->driver.lockstepId);
+			if (link) {
+				for (const struct GBASIOLockstepEvent* event = link->queue;
+				     event && queued[i] < MAX_LOCKSTEP_EVENTS; event = event->next) {
+					++queued[i];
+				}
+			}
+		}
+	}
+	spLogCallback(RETRO_LOG_DEBUG,
+	              "[splitscreen] slow emulation frame: %" PRId64 " us, steps=%" PRId32 ", slowest=P%d/%" PRId64
+	              " us, cycles=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "/%" PRIu32
+	              ", queued=%u/%u/%u/%u, asleep=0x%X, waiting=0x%X, transfer=%d\n",
+	              elapsed, steps, slowPlayer, slowStep, cycles[0], cycles[1], cycles[2], cycles[3],
+	              queued[0], queued[1], queued[2], queued[3], asleep, (unsigned) sp->coordinator.waiting,
+	              sp->coordinator.transferActive);
+}
+
 bool sp_run_frame(struct sp_manager* sp, void (*poll)(void),
                   uint32_t (*readKeys)(unsigned port)) {
 	if (poll) {
@@ -588,8 +627,11 @@ bool sp_run_frame(struct sp_manager* sp, void (*poll)(void),
 
 	int n = sp->nPlayers;
 	int32_t budget[SP_MAX_PLAYERS];
-	int32_t frameCycles[SP_MAX_PLAYERS];
-	bool anyCore = false;
+	uint32_t startCycles[SP_MAX_PLAYERS];
+	retro_perf_get_time_usec_t getTime = spGetTimeUsec;
+	retro_time_t frameStart = getTime ? getTime() : 0;
+	retro_time_t slowStep = 0;
+	int slowPlayer = 0;
 	for (int i = 0; i < n; ++i) {
 		struct sp_player* p = &sp->players[i];
 		uint32_t keys = readKeys ? readKeys((unsigned) i) : 0;
@@ -598,11 +640,11 @@ bool sp_run_frame(struct sp_manager* sp, void (*poll)(void),
 		if (fc <= 0) {
 			fc = SP_FRAME_CYCLES_FALLBACK;
 		}
-		frameCycles[i] = fc;
 		budget[i] = fc;
-		anyCore = true;
+		if (getTime) {
+			startCycles[i] = (uint32_t) mTimingCurrentTime(p->core->timing);
+		}
 	}
-	(void) anyCore;
 
 	bool progress = true;
 	int32_t steps = 0;
@@ -615,7 +657,15 @@ bool sp_run_frame(struct sp_manager* sp, void (*poll)(void),
 			}
 			progress = true;
 			int32_t before = mTimingCurrentTime(p->core->timing);
+			retro_time_t stepStart = getTime ? getTime() : 0;
 			p->core->runLoop(p->core);
+			if (getTime) {
+				retro_time_t stepTime = getTime() - stepStart;
+				if (stepTime > slowStep) {
+					slowStep = stepTime;
+					slowPlayer = i + 1;
+				}
+			}
 			int32_t delta = mTimingCurrentTime(p->core->timing) - before;
 			if (delta < 1) {
 				delta = 1;
@@ -631,6 +681,10 @@ bool sp_run_frame(struct sp_manager* sp, void (*poll)(void),
 				++p->framesProduced;
 			}
 		}
+	}
+	if (getTime) {
+		retro_time_t now = getTime();
+		_spLogSlowFrame(sp, now - frameStart, now, steps, slowPlayer, slowStep, startCycles);
 	}
 	if (steps >= SP_MAX_STEPS && progress) {
 		sp->stallRun = 0;
@@ -1299,6 +1353,7 @@ bool sp_unserialize(struct sp_manager* sp, const void* data, size_t size) {
 	/* Player 1's link state has already restored the shared coordinator. */
 	sp->stallRun = 0;
 	sp->stepCapRun = 0;
+	sp->lastSlowFrameLog = 0;
 	for (int i = 0; i < count; ++i) {
 		struct sp_player* p = &sp->players[i];
 		p->lastFrameCounter = p->core->frameCounter(p->core);
