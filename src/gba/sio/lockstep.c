@@ -192,6 +192,15 @@ static void GBASIOLockstepDriverDeinit(struct GBASIODriver* driver) {
 	lockstep->lockstepId = 0;
 }
 
+static void _resetEventQueue(struct GBASIOLockstepPlayer* player) {
+	player->queue = NULL;
+	for (unsigned i = 0; i + 1 < MAX_LOCKSTEP_EVENTS; ++i) {
+		player->buffer[i].next = &player->buffer[i + 1];
+	}
+	player->buffer[MAX_LOCKSTEP_EVENTS - 1].next = NULL;
+	player->freeList = &player->buffer[0];
+}
+
 static void GBASIOLockstepDriverReset(struct GBASIODriver* driver) {
 	struct GBASIOLockstepDriver* lockstep = (struct GBASIOLockstepDriver*) driver;
 	struct GBASIOLockstepCoordinator* coordinator = lockstep->coordinator;
@@ -203,11 +212,7 @@ static void GBASIOLockstepDriverReset(struct GBASIODriver* driver) {
 		player->mode = driver->p->mode;
 		player->playerId = -1;
 
-		int i;
-		for (i = 0; i < MAX_LOCKSTEP_EVENTS - 1; ++i) {
-			player->buffer[i].next = &player->buffer[i + 1];
-		}
-		player->freeList = &player->buffer[0];
+		_resetEventQueue(player);
 
 		MutexLock(&coordinator->mutex);
 		while (true) {
@@ -270,14 +275,9 @@ static void GBASIOLockstepDriverReset(struct GBASIODriver* driver) {
 	// clear the sleep flags so the restored system is quiescent and the games
 	// re-handshake on their own. (Observed via the --fs11 harness diag: P2/P3
 	// asleep=1 with no frame progress after a browser-exported DUALSTATE load.)
-	player->queue = NULL;
+	_resetEventQueue(player);
 	player->asleep = false;
 	player->dataReceived = false;
-	int q;
-	for (q = 0; q < MAX_LOCKSTEP_EVENTS - 1; ++q) {
-		player->buffer[q].next = &player->buffer[q + 1];
-	}
-	player->freeList = &player->buffer[0];
 	if (player->driver->user->wake) {
 		player->driver->user->wake(player->driver->user);
 	}
@@ -387,13 +387,8 @@ static bool GBASIOLockstepDriverLoadState(struct GBASIODriver* driver, const voi
 		player->asleep = false;
 	}
 
+	_resetEventQueue(player);
 	unsigned i;
-	for (i = 0; i < MAX_LOCKSTEP_EVENTS - 1; ++i) {
-		player->buffer[i].next = &player->buffer[i + 1];
-	}
-	player->freeList = &player->buffer[0];
-	player->queue = NULL;
-
 	struct GBASIOLockstepEvent** lastEvent = &player->queue;
 	for (i = 0; i < GBASIOLockstepSerializedFlagsGetNumEvents(flags) && i < MAX_LOCKSTEP_EVENTS; ++i) {
 		struct GBASIOLockstepEvent* event = player->freeList;
@@ -420,6 +415,7 @@ static bool GBASIOLockstepDriverLoadState(struct GBASIODriver* driver, const voi
 			break;
 		}
 	}
+	*lastEvent = NULL;
 
 	if (player->playerId == 0) {
 		LOAD_32LE(coordinator->cycle, 0, &state->coordinator.cycle);
