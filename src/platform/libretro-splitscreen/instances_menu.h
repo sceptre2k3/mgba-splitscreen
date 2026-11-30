@@ -8,7 +8,7 @@
 
 struct sp_video;
 
-/* Arm the menu. `defaultPlayers` (2-4) is the initially highlighted choice
+/* Arm the menu. `defaultPlayers` (1-4) is the initially highlighted choice
  * (the persisted Players per ROM core option). */
 void spMenuStart(int defaultPlayers);
 
@@ -16,13 +16,14 @@ void spMenuStart(int defaultPlayers);
 bool spMenuActive(void);
 
 /* Advance the menu one frame: read P1 input, redraw, and flip to confirmed
- * on A/Start. Draws through the same sp_video the game frames use. */
+ * on A/Start with unique active SRAM slots. */
 void spMenuFrame(struct sp_video* vid, void (*poll)(void), uint32_t (*readKeys)(unsigned port));
 
 /* One-shot: consumes the confirmation. True exactly once after A/Start. */
 bool spMenuTakeConfirmed(void);
 
-/* Chosen player count (2-4); valid at confirmation time. */
+/* Chosen player count and 1-based file slots, valid at confirmation time. */
 int spMenuSelection(void);
+const uint8_t* spMenuSaveSlots(void);
 
 #endif
