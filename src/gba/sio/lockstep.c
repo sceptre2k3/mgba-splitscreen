@@ -1677,7 +1677,12 @@ void _enqueueEvent(struct GBASIOLockstepCoordinator* coordinator, const struct G
 	}
 }
 
+static bool _transferCompletionPending(const struct GBASIOLockstepPlayer* player, struct mTiming* timing) {
+	return player->dataReceived && mTimingIsScheduled(timing, &player->driver->d.p->completeEvent);
+}
+
 void _lockstepEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
+	UNUSED(cyclesLate);
 	struct GBASIOLockstepDriver* lockstep = context;
 	struct GBASIOLockstepCoordinator* coordinator = lockstep->coordinator;
 	MutexLock(&coordinator->mutex);
@@ -1767,6 +1772,11 @@ void _lockstepEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) 
 		if (event->timestamp - GBASIOLockstepTime(player) > 0) {
 			break;
 		}
+		if (event->type == SIO_EV_HARD_SYNC && _transferCompletionPending(player, timing)) {
+			/* The primary can reach the end-of-transfer barrier before this
+			 * peer has delivered the completion and its serial IRQ. */
+			break;
+		}
 		player->queue = event->next;
 		struct GBASIOLockstepEvent reply = {
 			.playerId = player->playerId,
@@ -1789,14 +1799,16 @@ void _lockstepEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) 
 			GBASIOLockstepCoordinatorAckPlayer(coordinator, player);
 			GBASIOLockstepPlayerSleep(player);
 			break;
-		case SIO_EV_TRANSFER_START:
+		case SIO_EV_TRANSFER_START: {
 			_setData(coordinator, player->playerId, sio);
-			nextEvent = event->finishCycle - GBASIOLockstepTime(player) - cyclesLate;
-			player->driver->d.p->siocnt |= 0x80;
-			mTimingDeschedule(&sio->p->timing, &sio->completeEvent);
-			mTimingSchedule(&sio->p->timing, &sio->completeEvent, nextEvent);
+			/* The current link clock already includes callback lateness. */
+			int32_t finishDelay = (int32_t) ((uint32_t) event->finishCycle - (uint32_t) GBASIOLockstepTime(player));
+			sio->siocnt |= 0x80;
+			mTimingDeschedule(timing, &sio->completeEvent);
+			mTimingSchedule(timing, &sio->completeEvent, finishDelay);
 			GBASIOLockstepCoordinatorAckPlayer(coordinator, player);
 			break;
+		}
 		case SIO_EV_MODE_SET:
 			if (coordinator->transferActive && player->mode != event->mode) {
 				mLOG(GBA_SIO, DEBUG, "Switching modes while transfer is active");
@@ -1829,7 +1841,13 @@ void _lockstepEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) 
 	}
 
 	if (player->playerId != 0 && nextEvent <= LOCKSTEP_INTERVAL) {
-		if (!player->queue || wasDetach) {
+		if (_transferCompletionPending(player, timing)) {
+			/* Keep acknowledged peers runnable through completion. If a
+			 * due hard sync is waiting, revisit it after completion runs. */
+			if (nextEvent <= 0) {
+				nextEvent = mTimingUntil(timing, &sio->completeEvent);
+			}
+		} else if (!player->queue || wasDetach) {
 			GBASIOLockstepPlayerSleep(player);
 			// XXX: Is there a better way to gain sync lock at the beginning?
 			if (nextEvent < 4) {
