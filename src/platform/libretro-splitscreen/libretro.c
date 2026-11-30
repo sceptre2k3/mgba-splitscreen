@@ -69,6 +69,7 @@ static bool overlaysOpt = true;
 static bool lowPassOpt = false;  /* audio post: single-pole low-pass */
 static bool limiterOpt = true;   /* audio post: soft-knee limiter */
 static unsigned advertisedRate = SP_DEFAULT_AUDIO_RATE;
+static unsigned requestedRate = SP_DEFAULT_AUDIO_RATE;
 static double silenceFraction;
 static const double videoFps = 16777272.0 / 280896.0;
 static bool coreOptionsChanged; /* option visibility changed since last poll */
@@ -407,7 +408,6 @@ static void _readOptions(void) {
 
 #define SP_MAX_W 480
 #define SP_MAX_H 480  /* speaker view: 2x focused (320) + 1x strip (160) */
-static unsigned baseWidth, baseHeight; /* geometry the aspect was built from */
 
 static void _applyGeometry(void) {
 	int n = sp->nPlayers ? sp->nPlayers : pendingPlayers;
@@ -448,22 +448,16 @@ static void _applyGeometry(void) {
 		break;
 	}
 	if (wantW != lastWidth || wantH != lastHeight) {
-		struct retro_system_av_info info;
-		retro_get_system_av_info(&info);
-		info.geometry.base_width = wantW;
-		info.geometry.base_height = wantH;
-		/* retro_get_system_av_info derives the aspect from the PREVIOUS
-		 * base size; with it stale, the frontend stretched the new composite
-		 * to the old view's shape after every live layout switch. */
-		info.geometry.aspect_ratio = wantW / (double) wantH;
-		info.geometry.max_width = SP_MAX_W;
-		info.geometry.max_height = SP_MAX_H;
-		advertisedRate = (unsigned) info.timing.sample_rate;
-		environCallback(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info);
+		struct retro_game_geometry geometry = {
+			.base_width = wantW,
+			.base_height = wantH,
+			.max_width = SP_MAX_W,
+			.max_height = SP_MAX_H,
+			.aspect_ratio = wantW / (double) wantH,
+		};
 		lastWidth = wantW;
 		lastHeight = wantH;
-		baseWidth = wantW;
-		baseHeight = wantH;
+		environCallback(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
 	}
 	vid.width = wantW;
 	vid.height = wantH;
@@ -483,9 +477,8 @@ static void _clearContent(void) {
 	pendingLoad = false;
 	menuActive = false;
 	pendingPlayers = 0;
-	baseWidth = baseHeight = 0;
 	lastWidth = lastHeight = 0;
-	advertisedRate = SP_DEFAULT_AUDIO_RATE;
+	advertisedRate = requestedRate = SP_DEFAULT_AUDIO_RATE;
 	silenceFraction = 0;
 }
 
@@ -525,8 +518,6 @@ static void _commitSession(struct sp_manager* ready) {
 	pendingPlayers = 0;
 	silenceFraction = 0;
 	_readOptions();
-	lastWidth = lastHeight = 0; /* Send the accepted session's geometry and rate. */
-	_applyGeometry();
 	_setLayoutValues(sp->nPlayers);
 	_updateOptionVisibility();
 	char msg[96];
@@ -546,11 +537,20 @@ static bool _doLoad(int nPlayers) {
 static void _updateAudioTiming(void) {
 	sp_update_audio_rates(sp);
 	unsigned rate = sp->players[0].audioRate;
+	if (rate == requestedRate) {
+		return;
+	}
+	/* Request each observed transition once, even if the frontend declines it. */
+	requestedRate = rate;
 	if (rate != advertisedRate) {
 		struct retro_system_av_info info;
 		retro_get_system_av_info(&info);
-		advertisedRate = rate;
-		environCallback(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info);
+		if (environCallback(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info)) {
+			advertisedRate = rate;
+			silenceFraction = 0;
+		} else {
+			_spLogLine("frontend declined the Player 1 audio rate update");
+		}
 	}
 }
 
@@ -642,8 +642,8 @@ void retro_get_system_info(struct retro_system_info* info) {
 }
 
 void retro_get_system_av_info(struct retro_system_av_info* info) {
-	unsigned w = baseWidth ? baseWidth : (lastWidth ? lastWidth : 480);
-	unsigned h = baseHeight ? baseHeight : (lastHeight ? lastHeight : 160);
+	unsigned w = lastWidth ? lastWidth : 480;
+	unsigned h = lastHeight ? lastHeight : 160;
 	info->geometry.base_width = w;
 	info->geometry.base_height = h;
 	info->geometry.max_width = SP_MAX_W;
@@ -847,7 +847,6 @@ bool retro_unserialize(const void* data, size_t size) {
 		if (!sp_unserialize(sp, data, size)) {
 			return false;
 		}
-		_updateAudioTiming();
 		return true;
 	}
 	if (contentMode != SP_CONTENT_SINGLE_ROM || !romCopy || !romCopySize) {

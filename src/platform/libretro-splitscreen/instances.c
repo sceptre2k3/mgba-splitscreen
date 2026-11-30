@@ -1032,11 +1032,13 @@ static int16_t _softLimit(int32_t x) {
 
 size_t sp_audio(struct sp_manager* sp, enum spAudio source, int16_t* out, size_t outFrames) {
 	int n = sp->nPlayers;
-	/* Read every player first: mAudioBufferRead consumes, so all players must
-	 * drain every frame regardless of the audio option (otherwise a player's
-	 * buffer fills and the emulator blocks). Drain amount is an upstream-style
-	 * leaky average of actual production: locked to the production rate (no
-	 * drift, no backlog) while smoothing batch jitter. */
+	/* Drain every player to keep unselected buffers from accumulating stale
+	 * audio. Only the selected player sets the batch length in solo modes. */
+	int pick = (int) source;
+	bool mixed = source >= SP_AUDIO_MIX;
+	if (pick >= n) {
+		pick = 0;
+	}
 	size_t got[SP_MAX_PLAYERS];
 	size_t produced = 0;
 	for (int i = 0; i < n; ++i) {
@@ -1057,7 +1059,7 @@ size_t sp_audio(struct sp_manager* sp, enum spAudio source, int16_t* out, size_t
 			toRead = outFrames;
 		}
 		got[i] = mAudioBufferRead(p->audio, scratch[i], toRead);
-		if (got[i] > produced) {
+		if ((mixed || i == pick) && got[i] > produced) {
 			produced = got[i];
 		}
 	}
@@ -1065,7 +1067,7 @@ size_t sp_audio(struct sp_manager* sp, enum spAudio source, int16_t* out, size_t
 		return 0;
 	}
 
-	if (source >= SP_AUDIO_MIX) {
+	if (mixed) {
 		/* Mix across all players. */
 		for (size_t s = 0; s < produced; ++s) {
 			int32_t left = 0, right = 0;
@@ -1090,15 +1092,7 @@ size_t sp_audio(struct sp_manager* sp, enum spAudio source, int16_t* out, size_t
 			}
 		}
 	} else {
-		int pick = (int) source;
-		if (pick >= n) {
-			pick = 0;
-		}
 		for (size_t s = 0; s < produced; ++s) {
-			if (got[pick] <= s) {
-				out[s * 2] = out[s * 2 + 1] = 0;
-				continue;
-			}
 			if (sp->limiter) {
 				out[s * 2] = _softLimit(scratch[pick][s * 2]);
 				out[s * 2 + 1] = _softLimit(scratch[pick][s * 2 + 1]);
