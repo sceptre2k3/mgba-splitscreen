@@ -220,6 +220,7 @@ void spMenuFrame(struct sp_video* vid, void (*poll)(void), uint32_t (*readKeys)(
 			int next = sSel + direction;
 			if (next >= 0 && next < SP_MAX_PLAYERS) {
 				sSel = next;
+				memcpy(sSaveSlots, spDefaultSaveSlots, sizeof(sSaveSlots));
 			}
 		}
 	}
@@ -280,7 +281,7 @@ void spMenuFrame(struct sp_video* vid, void (*poll)(void), uint32_t (*readKeys)(
 void spMenuStart(int defaultPlayers) {
 	sActive = true;
 	sConfirmed = false;
-	sSel = defaultPlayers < 1 || defaultPlayers > SP_MAX_PLAYERS ? 1 : defaultPlayers - 1;
+	sSel = defaultPlayers < 1 || defaultPlayers > SP_MAX_PLAYERS ? 0 : defaultPlayers - 1;
 	sRow = 0;
 	memcpy(sSaveSlots, spDefaultSaveSlots, sizeof(sSaveSlots));
 	sLastKeys = 0;

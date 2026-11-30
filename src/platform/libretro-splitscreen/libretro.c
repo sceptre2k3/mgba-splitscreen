@@ -67,7 +67,7 @@ static unsigned lastHeight = 160;
 /* Forward: option values cached per frame. */
 static enum spLayout layoutOpt = SP_LAYOUT_AUTO;
 static enum spAudio audioOpt = SP_AUDIO_P1;
-static int playersOpt = 2;
+static int playersOpt = 1;
 static int focusedOpt = 0;   /* zero-based player index for speaker/focus/overlay */
 static bool fsAssistOpt = false;
 static bool overlaysOpt = true;
@@ -161,7 +161,7 @@ static struct mLogger coreLogger = { .log = _spCoreLog };
 static struct retro_core_option_v2_definition _optionDefs[] = {
 	{ "splitscreen_players", "Players per ROM (requires reload)", NULL,
 	  "Initial player count in the single-ROM boot menu. Two or more players use the virtual link cable.",
-	  NULL, NULL, { { NULL, NULL } }, "2" },
+	  NULL, NULL, { { NULL, NULL } }, "1" },
 	{ "splitscreen_layout", "View layout", NULL,
 	  "Applies live; per-viewer (each netplay client picks their own view).",
 	  NULL, NULL, { { NULL, NULL } }, "auto" },
@@ -416,11 +416,11 @@ static void _readOptions(void) {
 	}
 
 	var.key = "splitscreen_players";
-	playersOpt = 2;
+	playersOpt = 1;
 	if (environCallback(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-		playersOpt = atoi(var.value);
-		if (playersOpt < 1 || playersOpt > SP_MAX_PLAYERS) {
-			playersOpt = 2;
+		int players = atoi(var.value);
+		if (players >= 1 && players <= SP_MAX_PLAYERS) {
+			playersOpt = players;
 		}
 	}
 
@@ -697,7 +697,7 @@ void retro_set_environment(retro_environment_t env) {
 		if (!environCallback(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2, &_optionsV2)) {
 			static struct retro_variable vars[] = {
 				{ "splitscreen_players",
-				  "Players per ROM (requires reload); 2|1|3|4" },
+				  "Players per ROM (requires reload); 1|2|3|4" },
 				{ "splitscreen_layout",
 				  "View layout (applies live); auto|2x1|1x2|2x2|speaker|focus|overlay" },
 				{ "splitscreen_focus_player",
@@ -821,9 +821,9 @@ void retro_reset(void) {
 	 * to a full SIO teardown+rebuild, which only this path or retro_unload_game
 	 * can produce. Log which one the frontend asked for. */
 	_spLogLine("frontend requested RESET (retro_reset)");
+	/* Reset the active cores in place and preserve any pending menu selection. */
 	sp_reset(sp);
 	memset(&audioDebug, 0, sizeof(audioDebug));
-	menuActive = false; /* a reset restarts the game, not the boot menu */
 }
 
 static uint32_t _readKeys(unsigned port) {
