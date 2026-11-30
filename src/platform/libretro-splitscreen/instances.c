@@ -48,7 +48,7 @@ _Static_assert(offsetof(struct sp_player, lockstepUser) == 0,
 
 static void _spLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
-void (*spLogCallback)(const char* line) = NULL;
+retro_log_printf_t spLogCallback = NULL;
 retro_perf_get_time_usec_t spGetTimeUsec = NULL;
 
 static void _spLog(const char* fmt, ...) {
@@ -58,7 +58,7 @@ static void _spLog(const char* fmt, ...) {
 	vsnprintf(line, sizeof(line), fmt, args);
 	va_end(args);
 	if (spLogCallback) {
-		spLogCallback(line);
+		spLogCallback(RETRO_LOG_INFO, "[splitscreen] %s\n", line);
 	}
 }
 
@@ -587,7 +587,7 @@ void sp_reset(struct sp_manager* sp) {
 static void _spLogSlowFrame(struct sp_manager* sp, retro_time_t elapsed, retro_time_t now,
                             int32_t steps, int slowPlayer, retro_time_t slowStep,
                             const uint32_t startCycles[SP_MAX_PLAYERS]) {
-	if (elapsed < SP_SLOW_FRAME_USEC ||
+	if (!spLogCallback || elapsed < SP_SLOW_FRAME_USEC ||
 	    (sp->lastSlowFrameLog && now - sp->lastSlowFrameLog < SP_SLOW_LOG_INTERVAL_USEC)) {
 		return;
 	}
@@ -610,12 +610,13 @@ static void _spLogSlowFrame(struct sp_manager* sp, retro_time_t elapsed, retro_t
 			}
 		}
 	}
-	_spLog("slow emulation frame: %" PRId64 " us, steps=%" PRId32 ", slowest=P%d/%" PRId64
-	       " us, cycles=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "/%" PRIu32
-	       ", queued=%u/%u/%u/%u, asleep=0x%X, waiting=0x%X, transfer=%d",
-	       elapsed, steps, slowPlayer, slowStep, cycles[0], cycles[1], cycles[2], cycles[3],
-	       queued[0], queued[1], queued[2], queued[3], asleep, (unsigned) sp->coordinator.waiting,
-	       sp->coordinator.transferActive);
+	spLogCallback(RETRO_LOG_DEBUG,
+	              "[splitscreen] slow emulation frame: %" PRId64 " us, steps=%" PRId32 ", slowest=P%d/%" PRId64
+	              " us, cycles=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "/%" PRIu32
+	              ", queued=%u/%u/%u/%u, asleep=0x%X, waiting=0x%X, transfer=%d\n",
+	              elapsed, steps, slowPlayer, slowStep, cycles[0], cycles[1], cycles[2], cycles[3],
+	              queued[0], queued[1], queued[2], queued[3], asleep, (unsigned) sp->coordinator.waiting,
+	              sp->coordinator.transferActive);
 }
 
 bool sp_run_frame(struct sp_manager* sp, void (*poll)(void),
