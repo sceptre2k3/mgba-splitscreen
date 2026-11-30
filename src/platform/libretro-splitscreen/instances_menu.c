@@ -12,6 +12,7 @@
  */
 #include "instances_menu.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "instances.h"
@@ -22,12 +23,16 @@
 #define K_START (1u << 3)
 #define K_RIGHT (1u << 4)
 #define K_LEFT (1u << 5)
+#define K_UP (1u << 6)
+#define K_DOWN (1u << 7)
 #define K_L (1u << 9)
 #define K_R (1u << 8)
 
 static bool sActive;
 static bool sConfirmed;
-static int sSel; /* 0..2 -> 2..4 players */
+static int sSel; /* count selector index */
+static int sRow; /* zero selects the count; other rows select SRAM slots */
+static uint8_t sSaveSlots[SP_MAX_PLAYERS];
 static uint32_t sLastKeys;
 static unsigned sFrames;
 
@@ -187,10 +192,10 @@ static int textWidth(int scale, const char* text) {
 }
 
 #define MENU_W 480
-#define MENU_H 160
-#define CELL_W 100
-#define CELL_H 64
-#define CELL_Y 56
+#define CELL_W 84
+#define CELL_GAP 12
+#define CELL_H 44
+#define CELL_Y 32
 
 void spMenuFrame(struct sp_video* vid, void (*poll)(void), uint32_t (*readKeys)(unsigned port)) {
 	++sFrames;
@@ -200,17 +205,27 @@ void spMenuFrame(struct sp_video* vid, void (*poll)(void), uint32_t (*readKeys)(
 	uint32_t keys = readKeys ? readKeys(0) : 0;
 	uint32_t pressed = keys & ~sLastKeys;
 	sLastKeys = keys;
-	if (pressed & (K_LEFT | K_L)) {
-		if (sSel > 0) {
-			--sSel;
+	if ((pressed & K_UP) && sRow > 0) {
+		--sRow;
+	}
+	if ((pressed & K_DOWN) && sRow < spMenuSelection()) {
+		++sRow;
+	}
+	int direction = !!(pressed & (K_RIGHT | K_R)) - !!(pressed & (K_LEFT | K_L));
+	if (direction) {
+		if (sRow) {
+			uint8_t* slot = &sSaveSlots[sRow - 1];
+			*slot = (uint8_t) ((*slot - 1 + direction + SP_MAX_PLAYERS) % SP_MAX_PLAYERS + 1);
+		} else {
+			int next = sSel + direction;
+			if (next >= 0 && next < SP_MAX_PLAYERS) {
+				sSel = next;
+			}
 		}
 	}
-	if (pressed & (K_RIGHT | K_R)) {
-		if (sSel < 2) {
-			++sSel;
-		}
-	}
-	if (pressed & (K_A | K_START)) {
+	int count = spMenuSelection();
+	bool unique = sp_save_slots_valid(sSaveSlots, count);
+	if ((pressed & (K_A | K_START)) && unique) {
 		sConfirmed = true;
 	}
 
@@ -219,34 +234,55 @@ void spMenuFrame(struct sp_video* vid, void (*poll)(void), uint32_t (*readKeys)(
 
 	/* Title. */
 	const char* title = "HOW MANY PLAYERS?";
-	drawText(vid, (MENU_W - textWidth(2, title)) / 2, 14, 2, 0xFFFF, title);
+	drawText(vid, (MENU_W - textWidth(2, title)) / 2, 12, 2, 0xFFFF, title);
 
-	/* Choices: 2 / 3 / 4 players, each in that seat's color. */
-	for (int i = 0; i < 3; ++i) {
-		int x = 70 + i * 120;
+	int cellsWidth = SP_MAX_PLAYERS * CELL_W + (SP_MAX_PLAYERS - 1) * CELL_GAP;
+	for (int i = 0; i < SP_MAX_PLAYERS; ++i) {
+		int x = (MENU_W - cellsWidth) / 2 + i * (CELL_W + CELL_GAP);
 		uint16_t color = spPlayerColors[i];
-		char big[2] = { (char) ('2' + i), 0 };
-		int gx = x + (CELL_W - 3 * 6) / 2;
+		char big[2] = { (char) ('1' + i), 0 };
+		int gx = x + (CELL_W - textWidth(4, big)) / 2;
 		if (i == sSel) {
 			rect(vid, x - 3, CELL_Y - 3, CELL_W + 6, CELL_H + 6, 0xFFFF);
 		}
 		rect(vid, x, CELL_Y, CELL_W, CELL_H, color);
-		drawText(vid, gx, CELL_Y + 8, 6, 0xFFFF, big);
-		const char* cap = "PLAYERS";
-		drawText(vid, x + (CELL_W - textWidth(1, cap)) / 2, CELL_Y + CELL_H - 14, 1, color, cap);
+		drawText(vid, gx, CELL_Y + 5, 4, 0xFFFF, big);
+		const char* cap = i ? "PLAYERS" : "PLAYER";
+		drawText(vid, x + (CELL_W - textWidth(1, cap)) / 2, CELL_Y + CELL_H - 10, 1, color, cap);
 	}
 
-	/* Footer hint, blinking so it reads as "waiting for input". */
-	if (sFrames % 60u < 40u) {
-		const char* hint = "LEFT RIGHT TO CHOOSE - A OR START TO BOOT";
-		drawText(vid, (MENU_W - textWidth(1, hint)) / 2, 140, 1, 0x8410, hint);
+	unsigned slotUses[SP_MAX_PLAYERS] = {0};
+	for (int i = 0; i < count; ++i) {
+		++slotUses[sSaveSlots[i] - 1];
+	}
+	for (int i = 0; i < count; ++i) {
+		unsigned slotIndex = sSaveSlots[i] - 1;
+		char label[32];
+		snprintf(label, sizeof(label), "Screen %d srm: %s", i + 1, spSaveSlotNames[slotIndex]);
+		int w = textWidth(2, label);
+		int x = (MENU_W - w) / 2;
+		int y = 85 + i * 14;
+		uint16_t color = slotUses[slotIndex] > 1 ? spPlayerColors[0] : 0xFFFF;
+		if (sRow == i + 1) {
+			rect(vid, x - 6, y - 2, w + 12, 14, 0xFFFF);
+		}
+		drawText(vid, x, y, 2, color, label);
+	}
+
+	if (!unique || sFrames % 60u < 40u) {
+		const char* hint = unique ? "UP DOWN: ROW   LEFT RIGHT: CHANGE   A OR START: BOOT"
+		                          : "CHOOSE A DIFFERENT SRAM SLOT FOR EACH SCREEN";
+		drawText(vid, (MENU_W - textWidth(1, hint)) / 2, 149, 1,
+		         unique ? 0x8410 : spPlayerColors[0], hint);
 	}
 }
 
 void spMenuStart(int defaultPlayers) {
 	sActive = true;
 	sConfirmed = false;
-	sSel = defaultPlayers < 2 ? 0 : (defaultPlayers > 4 ? 2 : defaultPlayers - 2);
+	sSel = defaultPlayers < 1 || defaultPlayers > SP_MAX_PLAYERS ? 1 : defaultPlayers - 1;
+	sRow = 0;
+	memcpy(sSaveSlots, spDefaultSaveSlots, sizeof(sSaveSlots));
 	sLastKeys = 0;
 	sFrames = 0;
 }
@@ -265,5 +301,9 @@ bool spMenuTakeConfirmed(void) {
 }
 
 int spMenuSelection(void) {
-	return sSel + 2;
+	return sSel + 1;
+}
+
+const uint8_t* spMenuSaveSlots(void) {
+	return sSaveSlots;
 }
