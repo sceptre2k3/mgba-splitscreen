@@ -76,6 +76,13 @@ static bool limiterOpt = true;   /* audio post: soft-knee limiter */
 static unsigned advertisedRate = SP_DEFAULT_AUDIO_RATE;
 static unsigned requestedRate = SP_DEFAULT_AUDIO_RATE;
 static double silenceFraction;
+static bool debugLogging;
+static struct {
+	unsigned frames;
+	unsigned empty;
+	unsigned nonSilent;
+	unsigned shortBatches;
+} audioDebug;
 static const double videoFps = 16777272.0 / 280896.0;
 static bool coreOptionsChanged; /* option visibility changed since last poll */
 
@@ -149,6 +156,7 @@ static struct mLogger coreLogger = { .log = _spCoreLog };
  * struct is re-sent to the frontend on load. Frontends without v2 support
  * fall back to the legacy SET_VARIABLES string form below. */
 #define SP_OPT_LAYOUT 1 /* index of the layout definition in _optionDefs */
+#define SP_OPT_AUDIO 3
 
 static struct retro_core_option_v2_definition _optionDefs[] = {
 	{ "splitscreen_players", "Players per ROM (requires reload)", NULL,
@@ -175,8 +183,8 @@ static struct retro_core_option_v2_definition _optionDefs[] = {
 	{ "splitscreen_overlays", "Player outlines & badges", NULL,
 	  "Colored border and P-number tag on each player's screen (like the app).",
 	  NULL, NULL, { { NULL, NULL } }, "on" },
-	{ "splitscreen_debug_logging", "Debug logging (slow frames)", NULL,
-	  "Measure slow emulation frames. Set RetroArch's Core Logging Level to Debug to see the messages.",
+	{ "splitscreen_debug_logging", "Debug logging", NULL,
+	  "Log slow emulation frames and audio output. Set RetroArch's Core Logging Level to Debug to see the messages.",
 	  NULL, NULL, { { "off", "Off" }, { "on", "On" }, { NULL, NULL } }, "off" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
@@ -262,7 +270,7 @@ static void _initOptionDefs(void) {
 	};
 	_setValues(&_optionDefs[0], valsPlayers, 3);
 	_setValues(&_optionDefs[2], valsFocus, 4);
-	_setValues(&_optionDefs[3], valsAudio, 5);
+	_setValues(&_optionDefs[SP_OPT_AUDIO], valsAudio, 5);
 	_setValues(&_optionDefs[4], valsLowPass, 2);
 	_setValues(&_optionDefs[5], valsLimiter, 2);
 	_setValues(&_optionDefs[6], valsAssist, 2);
@@ -386,6 +394,7 @@ static void _readOptions(void) {
 	}
 
 	var.key = "splitscreen_audio";
+	enum spAudio previousAudio = audioOpt;
 	audioOpt = SP_AUDIO_P1;
 	if (environCallback(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
 		if (strcmp(var.value, "player 1") == 0) audioOpt = SP_AUDIO_P1;
@@ -432,8 +441,16 @@ static void _readOptions(void) {
 
 	var.key = "splitscreen_debug_logging";
 	var.value = NULL;
-	spGetTimeUsec = environCallback(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
-	    var.value && strcmp(var.value, "on") == 0 ? frontendGetTimeUsec : NULL;
+	debugLogging = environCallback(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+	    var.value && strcmp(var.value, "on") == 0 && logCallback;
+	spGetTimeUsec = debugLogging ? frontendGetTimeUsec : NULL;
+	if (audioDebug.frames && (!debugLogging || previousAudio != audioOpt)) {
+		memset(&audioDebug, 0, sizeof(audioDebug));
+	}
+	if (debugLogging && previousAudio != audioOpt) {
+		logCallback(RETRO_LOG_DEBUG, "[splitscreen] audio source changed to %s\n",
+		            _optionDefs[SP_OPT_AUDIO].values[audioOpt].label);
+	}
 
 	/* A persisted value may name a view the current session cannot show (e.g.
 	 * a saved quadrant layout after dropping to 2 players); fall back to Auto. */
@@ -526,6 +543,7 @@ static void _clearContent(void) {
 	lastWidth = lastHeight = 0;
 	advertisedRate = requestedRate = SP_DEFAULT_AUDIO_RATE;
 	silenceFraction = 0;
+	memset(&audioDebug, 0, sizeof(audioDebug));
 }
 
 static bool _copyContent(const struct retro_game_info* game, enum sp_content_mode mode,
@@ -563,6 +581,7 @@ static void _commitSession(struct sp_manager* ready) {
 	menuActive = false;
 	pendingPlayers = 0;
 	silenceFraction = 0;
+	memset(&audioDebug, 0, sizeof(audioDebug));
 	_readOptions();
 	_setLayoutValues(sp->nPlayers);
 	_updateOptionVisibility();
@@ -615,6 +634,26 @@ static void _sendSilence(void) {
 	}
 }
 
+static void _logAudioOutput(const int16_t* samples, size_t produced, size_t accepted) {
+	++audioDebug.frames;
+	audioDebug.empty += produced == 0;
+	audioDebug.shortBatches += accepted < produced;
+	for (size_t i = 0; i < produced * 2; ++i) {
+		if (samples[i]) {
+			++audioDebug.nonSilent;
+			break;
+		}
+	}
+	if (audioDebug.frames == 300) {
+		logCallback(RETRO_LOG_DEBUG,
+		            "[splitscreen] audio output over %u gameplay frames: %u with signal, "
+		            "%u with no samples, %u short frontend returns, advertised rate %u Hz\n",
+		            audioDebug.frames, audioDebug.nonSilent, audioDebug.empty,
+		            audioDebug.shortBatches, advertisedRate);
+		memset(&audioDebug, 0, sizeof(audioDebug));
+	}
+}
+
 /* ---- libretro API ---- */
 
 unsigned retro_api_version(void) {
@@ -653,7 +692,7 @@ void retro_set_environment(retro_environment_t env) {
 				{ "splitscreen_overlays",
 				  "Player outlines & badges; on|off" },
 				{ "splitscreen_debug_logging",
-				  "Debug logging (slow frames); off|on" },
+				  "Debug logging; off|on" },
 				{ NULL, NULL },
 			};
 			environCallback(RETRO_ENVIRONMENT_SET_VARIABLES, vars);
@@ -768,6 +807,7 @@ void retro_reset(void) {
 	 * can produce. Log which one the frontend asked for. */
 	_spLogLine("frontend requested RESET (retro_reset)");
 	sp_reset(sp);
+	memset(&audioDebug, 0, sizeof(audioDebug));
 	menuActive = false; /* a reset restarts the game, not the boot menu */
 }
 
@@ -823,10 +863,14 @@ void retro_run(void) {
 
 	int16_t mix[SP_AUDIO_MAX_FRAMES * 2];
 	size_t produced = sp_audio(sp, audioOpt, mix, SP_AUDIO_MAX_FRAMES);
+	size_t accepted = 0;
 	if (!produced) {
 		_sendSilence();
 	} else if (audioCallback) {
-		audioCallback(mix, produced);
+		accepted = audioCallback(mix, produced);
+	}
+	if (debugLogging) {
+		_logAudioOutput(mix, produced, accepted);
 	}
 }
 
@@ -908,6 +952,7 @@ bool retro_unserialize(const void* data, size_t size) {
 		if (!sp_unserialize(sp, data, size)) {
 			return false;
 		}
+		memset(&audioDebug, 0, sizeof(audioDebug));
 		return true;
 	}
 	if (contentMode != SP_CONTENT_SINGLE_ROM || !romCopy || !romCopySize) {
