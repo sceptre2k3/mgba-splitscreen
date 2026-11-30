@@ -262,16 +262,39 @@ static bool _spReadSave(struct sp_player* p, int index) {
 	return true;
 }
 
-static void _spSeedSave(struct sp_player* p, int index, const char* base,
+const char* const spSaveSlotNames[SP_MAX_PLAYERS] = { "srm", "srm2", "srm3", "srm4" };
+const uint8_t spDefaultSaveSlots[SP_MAX_PLAYERS] = { 1, 2, 3, 4 };
+
+bool sp_save_slots_valid(const uint8_t* slots, int count) {
+	unsigned seen = 0;
+	for (int i = 0; i < count; ++i) {
+		unsigned slot = slots[i];
+		if (!slot || slot > SP_MAX_PLAYERS || (seen & (1u << slot))) {
+			return false;
+		}
+		seen |= 1u << slot;
+	}
+	return true;
+}
+
+static void _spSeedSave(struct sp_player* p, int index, unsigned slot, const char* base,
                         const struct sp_manager* outgoing) {
-	static const char* const suffixes[] = { ".srm", ".srm2", ".srm3", ".srm4" };
-	if (outgoing && index < outgoing->nPlayers) {
-		const struct sp_player* old = &outgoing->players[index];
-		memcpy(p->saveData, old->saveData, p->saveSize);
-		memcpy(p->savePath, old->savePath, sizeof(p->savePath));
-		p->saveWritable = old->saveWritable;
-	} else if (base && base[0]) {
-		int len = snprintf(p->savePath, sizeof(p->savePath), "%s%s", base, suffixes[index]);
+	if (!slot) {
+		return; /* Frontend-managed subsystem save. */
+	}
+	if (outgoing) {
+		for (int i = 0; i < outgoing->nPlayers; ++i) {
+			if (outgoing->saveSlots[i] == slot) {
+				const struct sp_player* old = &outgoing->players[i];
+				memcpy(p->saveData, old->saveData, p->saveSize);
+				memcpy(p->savePath, old->savePath, sizeof(p->savePath));
+				p->saveWritable = old->saveWritable;
+				return;
+			}
+		}
+	}
+	if (base && base[0]) {
+		int len = snprintf(p->savePath, sizeof(p->savePath), "%s.%s", base, spSaveSlotNames[slot - 1]);
 		if (len <= 0 || (size_t) len >= sizeof(p->savePath)) {
 			p->savePath[0] = '\0';
 			_spLog("player %d: battery save path is too long", index + 1);
@@ -360,7 +383,8 @@ static void _spWriteSave(const struct sp_player* p, int index) {
 
 /* ---- Loading ---- */
 
-static bool _spLoadOne(struct sp_player* p, int index, const void* rom, size_t romSize) {
+static bool _spLoadOne(struct sp_player* p, int index, const void* rom, size_t romSize,
+                       bool linked) {
 	memset(p, 0, sizeof(*p));
 	p->playerId = index;
 
@@ -415,11 +439,13 @@ static bool _spLoadOne(struct sp_player* p, int index, const void* rom, size_t r
 	p->core->setVideoBuffer(p->core, p->videoBuf, SP_VIDEO_W);
 	p->audio = p->core->getAudioBuffer(p->core);
 
-	p->snapshot = anonymousMemoryMap(SP_VIDEO_W * SP_VIDEO_H * BYTES_PER_PIXEL);
-	if (!p->snapshot) {
-		return false;
+	if (linked) {
+		p->snapshot = anonymousMemoryMap(SP_VIDEO_W * SP_VIDEO_H * BYTES_PER_PIXEL);
+		if (!p->snapshot) {
+			return false;
+		}
+		memset(p->snapshot, 0, SP_VIDEO_W * SP_VIDEO_H * BYTES_PER_PIXEL);
 	}
-	memset(p->snapshot, 0, SP_VIDEO_W * SP_VIDEO_H * BYTES_PER_PIXEL);
 
 	/* Each slot owns its flash-1M-sized backing buffer. */
 	p->saveData = anonymousMemoryMap(GBA_SIZE_FLASH1M);
@@ -428,14 +454,6 @@ static bool _spLoadOne(struct sp_player* p, int index, const void* rom, size_t r
 	}
 	memset(p->saveData, 0xFF, GBA_SIZE_FLASH1M);
 	p->saveSize = GBA_SIZE_FLASH1M;
-
-	/* Link driver: create + attach BEFORE reset, or games see the cable
-	 * mid-boot (repo gotcha). */
-	p->lockstepUser.sleep = _lockstepSleep;
-	p->lockstepUser.wake = _lockstepWake;
-	p->lockstepUser.requestedId = _lockstepRequestedId;
-	p->lockstepUser.playerIdChanged = _lockstepPlayerIdChanged;
-	GBASIOLockstepDriverCreate(&p->driver, &p->lockstepUser);
 
 	return true;
 }
@@ -446,8 +464,15 @@ static void _spAttachLink(struct sp_manager* sp) {
 		return;
 	}
 	GBASIOLockstepCoordinatorInit(&sp->coordinator);
+	/* Install the link drivers before reset so games see the cable at boot. */
 	for (int i = 0; i < n; ++i) {
-		GBASIOLockstepCoordinatorAttach(&sp->coordinator, &sp->players[i].driver);
+		struct sp_player* p = &sp->players[i];
+		p->lockstepUser.sleep = _lockstepSleep;
+		p->lockstepUser.wake = _lockstepWake;
+		p->lockstepUser.requestedId = _lockstepRequestedId;
+		p->lockstepUser.playerIdChanged = _lockstepPlayerIdChanged;
+		GBASIOLockstepDriverCreate(&p->driver, &p->lockstepUser);
+		GBASIOLockstepCoordinatorAttach(&sp->coordinator, &p->driver);
 	}
 	sp->linkAttached = true;
 	_spLog("[splitscreen] link attached: %d players on the virtual cable", n);
@@ -461,7 +486,7 @@ static bool _spFinishLoad(struct sp_manager* sp, const char* saveBase,
 	_spAttachLink(sp);
 	for (int i = 0; i < sp->nPlayers; ++i) {
 		struct sp_player* p = &sp->players[i];
-		_spSeedSave(p, i, saveBase, outgoing);
+		_spSeedSave(p, i, sp->saveSlots[i], saveBase, outgoing);
 		struct VFile* save = VFileFromMemory(p->saveData, p->saveSize);
 		if (!save) {
 			return false;
@@ -481,14 +506,20 @@ static bool _spFinishLoad(struct sp_manager* sp, const char* saveBase,
 }
 
 bool sp_load(struct sp_manager* sp, int nPlayers, const void* rom, size_t romSize,
-             const char* saveBase, const struct sp_manager* outgoing) {
+             const char* saveBase, const uint8_t* saveSlots, const struct sp_manager* outgoing) {
 	if (nPlayers < 1 || nPlayers > SP_MAX_PLAYERS || !rom || !romSize) {
 		return false;
+	}
+	if (saveSlots && !sp_save_slots_valid(saveSlots, nPlayers)) {
+		return false;
+	}
+	if (saveSlots) {
+		memcpy(sp->saveSlots, saveSlots, (size_t) nPlayers);
 	}
 	sp->nPlayers = nPlayers;
 	bool ok = true;
 	for (int i = 0; i < nPlayers && ok; ++i) {
-		ok = _spLoadOne(&sp->players[i], i, rom, romSize);
+		ok = _spLoadOne(&sp->players[i], i, rom, romSize, nPlayers > 1);
 		if (!ok) {
 			_spLog("[splitscreen] player %d failed to load", i);
 		}
@@ -630,6 +661,20 @@ bool sp_run_frame(struct sp_manager* sp, void (*poll)(void),
 	uint32_t startCycles[SP_MAX_PLAYERS];
 	retro_perf_get_time_usec_t getTime = spGetTimeUsec;
 	retro_time_t frameStart = getTime ? getTime() : 0;
+	if (n == 1) {
+		struct sp_player* p = &sp->players[0];
+		p->core->setKeys(p->core, readKeys ? readKeys(0) : 0);
+		if (getTime) {
+			startCycles[0] = (uint32_t) mTimingCurrentTime(p->core->timing);
+		}
+		p->core->runFrame(p->core);
+		if (getTime) {
+			retro_time_t now = getTime();
+			_spLogSlowFrame(sp, now - frameStart, now, 1, 1, now - frameStart, startCycles);
+		}
+		return true;
+	}
+
 	retro_time_t slowStep = 0;
 	int slowPlayer = 0;
 	for (int i = 0; i < n; ++i) {
@@ -1174,6 +1219,11 @@ size_t sp_audio(struct sp_manager* sp, enum spAudio source, int16_t* out, size_t
 /* The private wire format in gba/sio/lockstep.c has a fixed-size assertion. */
 #define SP_LOCKSTEP_STATE_SIZE 0x1F0
 
+/* Immediately after the last slice, before any frontend padding. */
+static const uint8_t spSaveSlotTag[] = { 'S', 'R', 'M', 'S' };
+#define SP_SAVE_SLOT_VERSION 1
+#define SP_SAVE_SLOT_FOOTER_SIZE (sizeof(spSaveSlotTag) + 2 + SP_MAX_PLAYERS)
+
 struct sp_state_slice {
 	const uint8_t* data;
 	size_t size;
@@ -1183,8 +1233,8 @@ static size_t _spStateHeaderSize(int nPlayers) {
 	return (SP_STATE_HEADER_WORDS + (size_t) nPlayers) * sizeof(uint32_t);
 }
 
-size_t sp_serialize_size(int nPlayers) {
-	if (nPlayers < 2 || nPlayers > SP_MAX_PLAYERS) {
+size_t sp_serialize_size(int nPlayers, bool includeSaveSlots) {
+	if (nPlayers < 1 || nPlayers > SP_MAX_PLAYERS) {
 		return 0;
 	}
 	/* mCoreSaveStateNamed emits savedata, generic RTC (no custom source),
@@ -1194,7 +1244,8 @@ size_t sp_serialize_size(int nPlayers) {
 	const size_t sliceCapacity = sizeof(struct GBASerializedState) + GBA_SIZE_FLASH1M
 	    + sizeof(struct mRTCGenericState) + sizeof(uint32_t) + SP_LOCKSTEP_STATE_SIZE
 	    + 4 * SP_EXTDATA_HEADER_SIZE;
-	return _spStateHeaderSize(nPlayers) + (size_t) nPlayers * sliceCapacity;
+	return _spStateHeaderSize(nPlayers) + (size_t) nPlayers * sliceCapacity
+	    + (includeSaveSlots ? SP_SAVE_SLOT_FOOTER_SIZE : 0);
 }
 
 /* Walk the raw mGBA extdata table. With extdata == NULL, validate the
@@ -1239,14 +1290,15 @@ static bool _spStateExtdata(const struct sp_state_slice* slice, struct mStateExt
 	return false;
 }
 
-static int _spParseState(const void* data, size_t size, struct sp_state_slice slices[SP_MAX_PLAYERS]) {
+static int _spParseState(const void* data, size_t size, struct sp_state_slice slices[SP_MAX_PLAYERS],
+                         uint8_t* saveSlots) {
 	uint32_t header[SP_STATE_HEADER_WORDS];
 	if (!data || size < sizeof(header)) {
 		return 0;
 	}
 	memcpy(header, data, sizeof(header));
 	if (header[0] != SP_STATE_MAGIC || header[1] != SP_STATE_VERSION ||
-	    header[2] < 2 || header[2] > SP_MAX_PLAYERS) {
+	    header[2] < 1 || header[2] > SP_MAX_PLAYERS) {
 		return 0;
 	}
 	int nPlayers = (int) header[2];
@@ -1268,19 +1320,37 @@ static int _spParseState(const void* data, size_t size, struct sp_state_slice sl
 		}
 		offset += len;
 	}
+	const uint8_t* slots = spDefaultSaveSlots;
+	if (size - offset >= sizeof(spSaveSlotTag) &&
+	    !memcmp(bytes + offset, spSaveSlotTag, sizeof(spSaveSlotTag))) {
+		if (size - offset < SP_SAVE_SLOT_FOOTER_SIZE) {
+			return 0;
+		}
+		const uint8_t* footer = bytes + offset + sizeof(spSaveSlotTag);
+		if (footer[0] != SP_SAVE_SLOT_VERSION || footer[1] != nPlayers ||
+		    !sp_save_slots_valid(footer + 2, nPlayers)) {
+			return 0;
+		}
+		slots = footer + 2;
+	}
+	if (saveSlots) {
+		memcpy(saveSlots, slots, (size_t) nPlayers);
+	}
 	return nPlayers;
 }
 
-int sp_state_player_count(const void* data, size_t size) {
+int sp_state_player_count(const void* data, size_t size, uint8_t saveSlots[SP_MAX_PLAYERS]) {
 	struct sp_state_slice slices[SP_MAX_PLAYERS];
-	return _spParseState(data, size, slices);
+	return _spParseState(data, size, slices, saveSlots);
 }
 
 bool sp_serialize(struct sp_manager* sp, void* data, size_t size) {
 	size_t offset = _spStateHeaderSize(sp->nPlayers);
-	if (!data || size < offset) {
+	size_t footerSize = sp->saveSlots[0] ? SP_SAVE_SLOT_FOOTER_SIZE : 0;
+	if (!data || size < offset + footerSize) {
 		return false;
 	}
+	size_t sliceLimit = size - footerSize;
 	uint32_t header[] = { SP_STATE_MAGIC, SP_STATE_VERSION, (uint32_t) sp->nPlayers };
 	uint8_t* bytes = data;
 	memcpy(bytes, header, sizeof(header));
@@ -1291,11 +1361,11 @@ bool sp_serialize(struct sp_manager* sp, void* data, size_t size) {
 		}
 		bool saved = mCoreSaveStateNamed(sp->players[i].core, vfm, SP_STATE_FLAGS);
 		ssize_t n = saved ? vfm->size(vfm) : 0;
-		bool ok = n > 0 && (uint64_t) n <= UINT32_MAX && (size_t) n <= size - offset &&
+		bool ok = n > 0 && (uint64_t) n <= UINT32_MAX && (size_t) n <= sliceLimit - offset &&
 		    vfm->seek(vfm, 0, SEEK_SET) == 0 && vfm->read(vfm, bytes + offset, n) == n;
 		vfm->close(vfm);
 		if (!ok) {
-			_spLog("serialize: player %d failed to write state (%zd bytes, %zu available)", i + 1, n, size - offset);
+			_spLog("serialize: player %d failed to write state (%zd bytes, %zu available)", i + 1, n, sliceLimit - offset);
 			return false;
 		}
 		struct sp_state_slice slice = { bytes + offset, (size_t) n };
@@ -1305,6 +1375,14 @@ bool sp_serialize(struct sp_manager* sp, void* data, size_t size) {
 		uint32_t len = (uint32_t) n;
 		memcpy(bytes + sizeof(header) + (size_t) i * sizeof(len), &len, sizeof(len));
 		offset += len;
+	}
+	if (footerSize) {
+		memcpy(bytes + offset, spSaveSlotTag, sizeof(spSaveSlotTag));
+		offset += sizeof(spSaveSlotTag);
+		bytes[offset++] = SP_SAVE_SLOT_VERSION;
+		bytes[offset++] = (uint8_t) sp->nPlayers;
+		memcpy(bytes + offset, sp->saveSlots, sizeof(sp->saveSlots));
+		offset += sizeof(sp->saveSlots);
 	}
 	memset(bytes + offset, 0, size - offset);
 	return true;
@@ -1333,7 +1411,7 @@ static bool _spRestorePlayer(struct mCore* core, const struct sp_state_slice* sl
 
 bool sp_unserialize(struct sp_manager* sp, const void* data, size_t size) {
 	struct sp_state_slice slices[SP_MAX_PLAYERS];
-	int count = _spParseState(data, size, slices);
+	int count = _spParseState(data, size, slices, NULL);
 	if (!count || count != sp->nPlayers) {
 		return false;
 	}

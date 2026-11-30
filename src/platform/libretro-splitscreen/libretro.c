@@ -67,7 +67,7 @@ static unsigned lastHeight = 160;
 /* Forward: option values cached per frame. */
 static enum spLayout layoutOpt = SP_LAYOUT_AUTO;
 static enum spAudio audioOpt = SP_AUDIO_P1;
-static int playersOpt = 1;
+static int playersOpt = 2;
 static int focusedOpt = 0;   /* zero-based player index for speaker/focus/overlay */
 static bool fsAssistOpt = false;
 static bool overlaysOpt = true;
@@ -160,7 +160,7 @@ static struct mLogger coreLogger = { .log = _spCoreLog };
 
 static struct retro_core_option_v2_definition _optionDefs[] = {
 	{ "splitscreen_players", "Players per ROM (requires reload)", NULL,
-	  "Link N instances of one ROM (subsystems load distinct ROMs instead). 1-player mode was removed: this core is for linked multiplayer; use upstream mGBA to play solo.",
+	  "Initial player count in the single-ROM boot menu. Two or more players use the virtual link cable.",
 	  NULL, NULL, { { NULL, NULL } }, "2" },
 	{ "splitscreen_layout", "View layout", NULL,
 	  "Applies live; per-viewer (each netplay client picks their own view).",
@@ -247,7 +247,7 @@ static void _setLayoutValues(int n) {
 
 static void _initOptionDefs(void) {
 	static const struct retro_core_option_value valsPlayers[] = {
-		{ "2", "2" }, { "3", "3" }, { "4", "4" },
+		{ "1", "1" }, { "2", "2" }, { "3", "3" }, { "4", "4" },
 	};
 	static const struct retro_core_option_value valsFocus[] = {
 		{ "1", "Player 1" }, { "2", "Player 2" }, { "3", "Player 3" }, { "4", "Player 4" },
@@ -268,7 +268,7 @@ static void _initOptionDefs(void) {
 	static const struct retro_core_option_value valsLimiter[] = {
 		{ "on", "On" }, { "off", "Off" },
 	};
-	_setValues(&_optionDefs[0], valsPlayers, 3);
+	_setValues(&_optionDefs[0], valsPlayers, sizeof(valsPlayers) / sizeof(*valsPlayers));
 	_setValues(&_optionDefs[2], valsFocus, 4);
 	_setValues(&_optionDefs[SP_OPT_AUDIO], valsAudio, 5);
 	_setValues(&_optionDefs[4], valsLowPass, 2);
@@ -287,6 +287,14 @@ static bool _updateOptionVisibility(void) {
 	d.visible = n > 1;
 	d.key = "splitscreen_focus_player";
 	environCallback(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &d);
+	static const char* const multiplayerOptions[] = {
+		"splitscreen_layout", "splitscreen_audio", "splitscreen_fs_assist", "splitscreen_overlays",
+	};
+	d.visible = n != 1;
+	for (size_t i = 0; i < sizeof(multiplayerOptions) / sizeof(*multiplayerOptions); ++i) {
+		d.key = multiplayerOptions[i];
+		environCallback(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &d);
+	}
 	bool changed = coreOptionsChanged;
 	coreOptionsChanged = false;
 	return changed;
@@ -403,14 +411,15 @@ static void _readOptions(void) {
 		else if (strcmp(var.value, "player 4") == 0) audioOpt = SP_AUDIO_P4;
 		else if (strcmp(var.value, "mixed") == 0) audioOpt = SP_AUDIO_MIX;
 	}
+	if (sp->nPlayers == 1) {
+		audioOpt = SP_AUDIO_P1;
+	}
 
 	var.key = "splitscreen_players";
-	/* 1-player sessions were removed (this core is linked-multiplayer only);
-	 * a stale persisted "1" clamps to 2 so old configs still load. */
 	playersOpt = 2;
 	if (environCallback(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
 		playersOpt = atoi(var.value);
-		if (playersOpt < 2 || playersOpt > SP_MAX_PLAYERS) {
+		if (playersOpt < 1 || playersOpt > SP_MAX_PLAYERS) {
 			playersOpt = 2;
 		}
 	}
@@ -472,10 +481,10 @@ static void _readOptions(void) {
 #define SP_MAX_W 480
 #define SP_MAX_H 480  /* speaker view: 2x focused (320) + 1x strip (160) */
 
-static void _applyGeometry(void) {
+static struct retro_game_geometry _geometry(void) {
 	int n = sp->nPlayers ? sp->nPlayers : pendingPlayers;
 	unsigned wantW, wantH;
-	switch (layoutOpt) {
+	switch (menuActive || n == 1 ? SP_LAYOUT_AUTO : layoutOpt) {
 	case SP_LAYOUT_2X1:
 		wantW = 480;
 		wantH = 160;
@@ -501,7 +510,10 @@ static void _applyGeometry(void) {
 		break;
 	case SP_LAYOUT_AUTO:
 	default:
-		if (n <= 2) {
+		if (!menuActive && n == 1) {
+			wantW = SP_VIDEO_W;
+			wantH = SP_VIDEO_H;
+		} else if (menuActive || n <= 2) {
 			wantW = 480;
 			wantH = 160;
 		} else {
@@ -510,21 +522,25 @@ static void _applyGeometry(void) {
 		}
 		break;
 	}
-	if (wantW != lastWidth || wantH != lastHeight) {
-		struct retro_game_geometry geometry = {
-			.base_width = wantW,
-			.base_height = wantH,
-			.max_width = SP_MAX_W,
-			.max_height = SP_MAX_H,
-			.aspect_ratio = wantW / (double) wantH,
-		};
-		lastWidth = wantW;
-		lastHeight = wantH;
+	return (struct retro_game_geometry) {
+		.base_width = wantW,
+		.base_height = wantH,
+		.max_width = SP_MAX_W,
+		.max_height = SP_MAX_H,
+		.aspect_ratio = wantW / (double) wantH,
+	};
+}
+
+static void _applyGeometry(void) {
+	struct retro_game_geometry geometry = _geometry();
+	if (geometry.base_width != lastWidth || geometry.base_height != lastHeight) {
+		lastWidth = geometry.base_width;
+		lastHeight = geometry.base_height;
 		environCallback(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
 	}
-	vid.width = wantW;
-	vid.height = wantH;
-	vid.outSize = (size_t) wantW * wantH * BYTES_PER_PIXEL;
+	vid.width = geometry.base_width;
+	vid.height = geometry.base_height;
+	vid.outSize = (size_t) vid.width * vid.height * BYTES_PER_PIXEL;
 }
 
 static void _clearContent(void) {
@@ -566,7 +582,8 @@ static bool _copyContent(const struct retro_game_info* game, enum sp_content_mod
 	contentMode = mode;
 	pendingPlayers = nPlayers;
 	pendingLoad = true;
-	stateCapacity = sp_serialize_size(mode == SP_CONTENT_SINGLE_ROM ? SP_MAX_PLAYERS : nPlayers);
+	bool singleRom = mode == SP_CONTENT_SINGLE_ROM;
+	stateCapacity = sp_serialize_size(singleRom ? SP_MAX_PLAYERS : nPlayers, singleRom);
 	return true;
 }
 
@@ -586,12 +603,16 @@ static void _commitSession(struct sp_manager* ready) {
 	_setLayoutValues(sp->nPlayers);
 	_updateOptionVisibility();
 	char msg[96];
-	snprintf(msg, sizeof(msg), "loaded %d linked players (per-viewer views active)", sp->nPlayers);
+	snprintf(msg, sizeof(msg), "loaded %d GBA instance%s", sp->nPlayers,
+	         sp->linkAttached ? "s with link cable" : "");
 	_spLogLine(msg);
 }
 
-static bool _doLoad(int nPlayers) {
-	if (!sp_load(sp, nPlayers, romCopy, romCopySize, saveBase, NULL)) {
+static bool _doLoad(int nPlayers, const uint8_t* saveSlots) {
+	if (contentMode == SP_CONTENT_SINGLE_ROM && !saveSlots) {
+		saveSlots = spDefaultSaveSlots;
+	}
+	if (!sp_load(sp, nPlayers, romCopy, romCopySize, saveBase, saveSlots, NULL)) {
 		_clearContent();
 		return false;
 	}
@@ -676,7 +697,7 @@ void retro_set_environment(retro_environment_t env) {
 		if (!environCallback(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2, &_optionsV2)) {
 			static struct retro_variable vars[] = {
 				{ "splitscreen_players",
-				  "Players per ROM (requires reload); 2|3|4" },
+				  "Players per ROM (requires reload); 2|1|3|4" },
 				{ "splitscreen_layout",
 				  "View layout (applies live); auto|2x1|1x2|2x2|speaker|focus|overlay" },
 				{ "splitscreen_focus_player",
@@ -729,13 +750,7 @@ void retro_get_system_info(struct retro_system_info* info) {
 }
 
 void retro_get_system_av_info(struct retro_system_av_info* info) {
-	unsigned w = lastWidth ? lastWidth : 480;
-	unsigned h = lastHeight ? lastHeight : 160;
-	info->geometry.base_width = w;
-	info->geometry.base_height = h;
-	info->geometry.max_width = SP_MAX_W;
-	info->geometry.max_height = SP_MAX_H;
-	info->geometry.aspect_ratio = w / (double) h;
+	info->geometry = _geometry();
 	/* 59.7275 Hz GBA video. The sample rate is DYNAMIC: games may rewrite
 	 * SOUNDBIAS (Mario Kart Super Circuit does at boot), which changes the
 	 * emulator's production rate (32768 -> 65536 Hz). Advertising a stale
@@ -829,13 +844,13 @@ void retro_run(void) {
 		videoCallback(vid.out, vid.width, vid.height, vid.width * BYTES_PER_PIXEL);
 		_sendSilence();
 		if (spMenuTakeConfirmed()) {
-			if (!_doLoad(spMenuSelection())) {
+			if (!_doLoad(spMenuSelection(), spMenuSaveSlots())) {
 				_spLogLine("ERROR: load failed after menu; refusing to run");
 			}
 		}
 		return;
 	}
-	if (pendingLoad && !_doLoad(pendingPlayers)) {
+	if (pendingLoad && !_doLoad(pendingPlayers, NULL)) {
 		_spLogLine("ERROR: load failed; refusing to run");
 		return;
 	}
@@ -858,8 +873,12 @@ void retro_run(void) {
 	sp_run_frame(sp, inputPollCallback, _readKeys);
 	_updateAudioTiming();
 
-	sp_composite(sp, &vid, overlaysOpt);
-	videoCallback(vid.out, vid.width, vid.height, vid.width * BYTES_PER_PIXEL);
+	if (sp->nPlayers == 1) {
+		videoCallback(sp->players[0].videoBuf, SP_VIDEO_W, SP_VIDEO_H, SP_VIDEO_W * BYTES_PER_PIXEL);
+	} else {
+		sp_composite(sp, &vid, overlaysOpt);
+		videoCallback(vid.out, vid.width, vid.height, vid.width * BYTES_PER_PIXEL);
+	}
 
 	int16_t mix[SP_AUDIO_MAX_FRAMES * 2];
 	size_t produced = sp_audio(sp, audioOpt, mix, SP_AUDIO_MAX_FRAMES);
@@ -944,23 +963,26 @@ bool retro_serialize(void* data, size_t size) {
 }
 
 bool retro_unserialize(const void* data, size_t size) {
-	int count = sp_state_player_count(data, size);
+	uint8_t saveSlots[SP_MAX_PLAYERS];
+	int count = sp_state_player_count(data, size, saveSlots);
 	if (!count) {
 		return false;
 	}
-	if (count == sp->nPlayers) {
+	bool singleRom = contentMode == SP_CONTENT_SINGLE_ROM;
+	if (count == sp->nPlayers &&
+	    (!singleRom || !memcmp(saveSlots, sp->saveSlots, (size_t) count))) {
 		if (!sp_unserialize(sp, data, size)) {
 			return false;
 		}
 		memset(&audioDebug, 0, sizeof(audioDebug));
 		return true;
 	}
-	if (contentMode != SP_CONTENT_SINGLE_ROM || !romCopy || !romCopySize) {
+	if (!singleRom || !romCopy || !romCopySize) {
 		return false;
 	}
 
 	struct sp_manager* candidate = sp == &managers[0] ? &managers[1] : &managers[0];
-	if (!sp_load(candidate, count, romCopy, romCopySize, saveBase, sp)) {
+	if (!sp_load(candidate, count, romCopy, romCopySize, saveBase, saveSlots, sp)) {
 		return false;
 	}
 	if (!sp_unserialize(candidate, data, size)) {

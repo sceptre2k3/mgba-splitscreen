@@ -29,6 +29,10 @@ CXX_GUARD_START
 #define SP_VIDEO_H 160
 #define SP_DEFAULT_AUDIO_RATE 32768
 
+extern const char* const spSaveSlotNames[SP_MAX_PLAYERS];
+extern const uint8_t spDefaultSaveSlots[SP_MAX_PLAYERS];
+bool sp_save_slots_valid(const uint8_t* slots, int count);
+
 /* Per-screen player overlays (ported from the app's screen-cell styling):
  * a 3px inset outline in the player's color plus a bottom-right P-number
  * badge, sized in composite pixels so they match across views. */
@@ -93,6 +97,7 @@ struct sp_player {
 struct sp_manager {
 	struct sp_player players[SP_MAX_PLAYERS];
 	int nPlayers;
+	uint8_t saveSlots[SP_MAX_PLAYERS]; /* 1-based file slots; zero for subsystem saves */
 	struct GBASIOLockstepCoordinator coordinator;
 	bool linkAttached;         /* true when nPlayers > 1 (link wired up) */
 	bool fsSuppressed;         /* host FS-assist policy, re-applied on reset */
@@ -124,10 +129,10 @@ struct sp_video {
 
 /* Load `nPlayers` copies of `rom` (all players may share the same source
  * buffer; each player gets its own memory copy + save). Returns true on
- * success from a fresh or retired manager. The save base is optional.
- * Shared slots can inherit save data and write permissions from outgoing. */
+ * success from a fresh or retired manager. Pass NULL for saveSlots for a
+ * frontend-managed subsystem. Shared file slots inherit outgoing SRAM. */
 bool sp_load(struct sp_manager* sp, int nPlayers, const void* rom, size_t romSize,
-             const char* saveBase, const struct sp_manager* outgoing);
+             const char* saveBase, const uint8_t* saveSlots, const struct sp_manager* outgoing);
 void sp_save_base(char base[PATH_MAX], const char* romPath, const char* saveDir);
 void sp_accept(struct sp_manager* sp);
 
@@ -159,8 +164,8 @@ void sp_set_fs_assist(struct sp_manager* sp, bool on);
 
 /* Deterministic save-state serialization: coordinator + every core, padded to
  * a fixed size (retro_serialize_size must never shrink mid-session). */
-size_t sp_serialize_size(int nPlayers);
-int sp_state_player_count(const void* data, size_t size);
+size_t sp_serialize_size(int nPlayers, bool includeSaveSlots);
+int sp_state_player_count(const void* data, size_t size, uint8_t saveSlots[SP_MAX_PLAYERS]);
 bool sp_serialize(struct sp_manager* sp, void* data, size_t size);
 bool sp_unserialize(struct sp_manager* sp, const void* data, size_t size);
 
