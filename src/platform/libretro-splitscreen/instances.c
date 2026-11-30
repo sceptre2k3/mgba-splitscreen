@@ -132,13 +132,22 @@ void sp_save_base(char base[PATH_MAX], const char* romPath, const char* saveDir)
 		name += 2;
 	}
 #endif
-	for (const char* c = name; *c; ++c) {
-		if (_spIsSeparator(*c)) {
-			name = c + 1;
+	const char* dot = NULL;
+	const char* end = name;
+	for (; *end; ++end) {
+		if (_spIsSeparator(*end)) {
+			name = end + 1;
+			dot = NULL;
+		} else if (*end == '.') {
+			dot = end;
+		} else if (*end == '#' && end[1] && dot &&
+		           ((end - dot == 4 && strncasecmp(dot, ".zip", 4) == 0) ||
+		            (end - dot == 3 && strncasecmp(dot, ".7z", 3) == 0))) {
+			/* A RetroArch archive member path uses the outer file's stem. */
+			break;
 		}
 	}
-	const char* dot = strrchr(name, '.');
-	size_t nameLen = dot ? (size_t) (dot - name) : strlen(name);
+	size_t nameLen = (size_t) ((dot ? dot : end) - name);
 	if (!nameLen || strcmp(name, "..") == 0) {
 		_spLog("battery persistence disabled: missing ROM basename");
 		return;
