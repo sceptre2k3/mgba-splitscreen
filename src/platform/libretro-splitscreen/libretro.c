@@ -795,14 +795,28 @@ static uint32_t _readKeys(unsigned port) {
 }
 
 void retro_run(void) {
+	/* Frontend output flags only control presentation. Continue all cores and
+	 * drain their audio even when presentation is disabled. Unsupported queries
+	 * retain the normal audio/video callbacks. */
+	int avEnable = 3;
+	int frontendAV = 3;
+	if (environCallback(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &frontendAV)) {
+		avEnable = frontendAV;
+	}
+	bool videoEnabled = (avEnable & 1) && videoCallback;
+	bool audioEnabled = (avEnable & 2) && !(avEnable & 8) && audioCallback;
 	/* Boot menu (single-ROM loads): render through the normal video callback
 	 * until P1 confirms a count, then spin the sessions up in-place. The
 	 * frontend sees only a slow-loading core. */
 	if (menuActive) {
 		_applyGeometry(); /* 480x160 menu canvas before the first draw */
 		spMenuFrame(&vid, inputPollCallback, _readKeys);
-		videoCallback(vid.out, vid.width, vid.height, vid.width * BYTES_PER_PIXEL);
-		_sendSilence();
+		if (videoEnabled) {
+			videoCallback(vid.out, vid.width, vid.height, vid.width * BYTES_PER_PIXEL);
+		}
+		if (audioEnabled) {
+			_sendSilence();
+		}
 		if (spMenuTakeConfirmed()) {
 			if (!_doLoad(spMenuSelection(), spMenuSaveSlots())) {
 				_spLogLine("ERROR: load failed after menu; refusing to run");
@@ -829,22 +843,22 @@ void retro_run(void) {
 	sp->limiter = limiterOpt;
 	_applyGeometry();
 
-	/* Even a step-cap bailout still presents the last complete snapshots. */
+	/* Even a step-cap bailout can present the last complete snapshots. */
 	sp_run_frame(sp, inputPollCallback, _readKeys);
 	_updateAudioTiming();
 
-	if (sp->nPlayers == 1) {
+	if (videoEnabled && sp->nPlayers == 1) {
 		videoCallback(sp->players[0].videoBuf, SP_VIDEO_W, SP_VIDEO_H, SP_VIDEO_W * BYTES_PER_PIXEL);
-	} else {
+	} else if (videoEnabled) {
 		sp_composite(sp, &vid, overlaysOpt);
 		videoCallback(vid.out, vid.width, vid.height, vid.width * BYTES_PER_PIXEL);
 	}
 
 	int16_t mix[SP_AUDIO_MAX_FRAMES * 2];
 	size_t produced = sp_audio(sp, audioOpt, mix, SP_AUDIO_MAX_FRAMES);
-	if (!produced) {
+	if (audioEnabled && !produced) {
 		_sendSilence();
-	} else if (audioCallback) {
+	} else if (audioEnabled) {
 		audioCallback(mix, produced);
 	}
 }

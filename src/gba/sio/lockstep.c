@@ -1354,6 +1354,11 @@ void GBASIOLockstepCoordinatorSetFSSuppressed(struct GBASIOLockstepCoordinator* 
 	// 4P A/B with the ack barrier in place logged zero stalled transfers BOTH
 	// ways. Default it off; keep it available for A/B runs.
 	MutexLock(&coordinator->mutex);
+	// Repeated host updates must not reset the assist or repeat the log.
+	if (coordinator->fsSuppressed == suppressed) {
+		MutexUnlock(&coordinator->mutex);
+		return;
+	}
 	coordinator->fsSuppressed = suppressed;
 	if (suppressed) {
 		coordinator->fsAssistEnabled = false;
@@ -1364,12 +1369,12 @@ void GBASIOLockstepCoordinatorSetFSSuppressed(struct GBASIOLockstepCoordinator* 
 		coordinator->fsQuietRounds = 0;
 		coordinator->fsKickEnabled = false;
 		coordinator->fsKickCountdown = 0;
-		mLOG(GBA_SIO, WARN, "FS assist: suppressed by host");
+		mLOG(GBA_SIO, DEBUG, "FS assist: suppressed by host");
 	} else {
 		// Re-probe on the next opportunity and re-enable the kick.
 		coordinator->fsAssistChecked = false;
 		coordinator->fsKickEnabled = true;
-		mLOG(GBA_SIO, WARN, "FS assist: re-enabled by host");
+		mLOG(GBA_SIO, DEBUG, "FS assist: re-enabled by host");
 	}
 	MutexUnlock(&coordinator->mutex);
 }
