@@ -26,6 +26,7 @@
 #include <mgba-util/memory.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -39,6 +40,21 @@ static void _spResetAudioPost(void); /* defined with the audio helpers */
 #define SP_FRAME_CYCLES_FALLBACK 280896
 #define SP_SLOW_FRAME_USEC 50000
 #define SP_SLOW_LOG_INTERVAL_USEC 1000000
+/* Step-cap watchdog: log once after this streak... */
+#define SP_STEP_CAP_LOG_FRAMES 60
+/* ...and rebuild the link every this many consecutive capped frames. */
+#define SP_STEP_CAP_RECOVER_FRAMES 10
+/* A healthy 4-player frame takes a few ms even on a Pi; 250 ms means the
+ * frame loop is spinning, not working. */
+#define SP_FRAME_WALL_LIMIT_USEC 250000
+
+static unsigned _spAsleepMask(const struct sp_manager* sp) {
+	unsigned mask = 0;
+	for (int i = 0; i < sp->nPlayers; ++i) {
+		mask |= (unsigned) sp->players[i].asleep << i;
+	}
+	return mask;
+}
 
 /* The lockstep callbacks recover the owning sp_player by casting the passed
  * &p->lockstepUser back to struct sp_player*, which is only valid when the
@@ -726,6 +742,13 @@ bool sp_run_frame(struct sp_manager* sp, void (*poll)(void),
 				++p->framesProduced;
 			}
 		}
+		/* Wall-clock guard: a wedged link can make one frame take seconds,
+		 * which starves the frontend (hotkeys such as exit stop registering).
+		 * Treat an overlong frame like a step-cap bailout so the watchdog
+		 * below counts it and resyncs the link. */
+		if (progress && getTime && getTime() - frameStart > SP_FRAME_WALL_LIMIT_USEC) {
+			steps = SP_MAX_STEPS;
+		}
 	}
 	if (getTime) {
 		retro_time_t now = getTime();
@@ -733,9 +756,23 @@ bool sp_run_frame(struct sp_manager* sp, void (*poll)(void),
 	}
 	if (steps >= SP_MAX_STEPS && progress) {
 		sp->stallRun = 0;
-		if (sp->stepCapRun < 60 && ++sp->stepCapRun == 60) {
+		if (sp->stepCapRun < UINT_MAX) {
+			++sp->stepCapRun;
+		}
+		if (sp->stepCapRun == SP_STEP_CAP_LOG_FRAMES) {
 			_spLog("STALL: %d players hit the %d-step frame cap for %u consecutive frames",
 			       n, SP_MAX_STEPS, sp->stepCapRun);
+		}
+		/* Awake-spinner wedge: some player is still stepping, so the
+		 * all-asleep recovery below never fires, but the link makes no real
+		 * progress. Each capped frame costs 100k runLoop calls (seconds on a
+		 * Pi), so the screens crawl and the frontend stops answering hotkeys.
+		 * Rebuild the link after a short streak; repeat while it persists. */
+		if (sp->linkAttached && sp->stepCapRun % SP_STEP_CAP_RECOVER_FRAMES == 0) {
+			_spLog("STALL: step cap for %u consecutive frames; resyncing the link (asleep=0x%X, waiting=0x%X, transferActive=%d)",
+			       sp->stepCapRun, _spAsleepMask(sp), (unsigned) sp->coordinator.waiting,
+			       sp->coordinator.transferActive);
+			GBASIOLockstepCoordinatorResync(&sp->coordinator);
 		}
 		return false;
 	}
