@@ -125,6 +125,7 @@ void GBASIOLockstepCoordinatorAttach(struct GBASIOLockstepCoordinator*, struct G
 void GBASIOLockstepCoordinatorDetach(struct GBASIOLockstepCoordinator*, struct GBASIOLockstepDriver*);
 size_t GBASIOLockstepCoordinatorAttached(struct GBASIOLockstepCoordinator*);
 void GBASIOLockstepCoordinatorRecover(struct GBASIOLockstepCoordinator*);
+void GBASIOLockstepCoordinatorResync(struct GBASIOLockstepCoordinator*);
 
 void GBASIOLockstepDriverCreate(struct GBASIOLockstepDriver*, struct mLockstepUser*);
 
