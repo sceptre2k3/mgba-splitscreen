@@ -113,6 +113,7 @@ static void _enqueueEvent(struct GBASIOLockstepCoordinator*, const struct GBASIO
 static void _setData(struct GBASIOLockstepCoordinator*, uint32_t id, struct GBASIO* sio);
 static void _setReady(struct GBASIOLockstepCoordinator*, struct GBASIOLockstepPlayer* activePlayer, int playerId, enum GBASIOMode mode);
 static void _hardSync(struct GBASIOLockstepCoordinator*, struct GBASIOLockstepPlayer*);
+static void _resyncLocked(struct GBASIOLockstepCoordinator*);
 
 static void _lockstepEvent(struct mTiming*, void* context, uint32_t cyclesLate);
 
@@ -1141,6 +1142,30 @@ static void _fsAssistKick(struct GBASIOLockstepCoordinator* coordinator) {
 	}
 }
 
+/* Remove every queued event of one type from all attached players (caller
+ * holds the mutex). Used when the round that produced them has been
+ * abandoned, so replaying them later cannot ack a different barrier. */
+static void _dropQueuedEvents(struct GBASIOLockstepCoordinator* coordinator, enum GBASIOLockstepEventType type) {
+	int i;
+	for (i = 0; i < coordinator->nAttached; ++i) {
+		struct GBASIOLockstepPlayer* player = TableLookup(&coordinator->players, coordinator->attachedPlayers[i]);
+		if (!player) {
+			continue;
+		}
+		struct GBASIOLockstepEvent** link = &player->queue;
+		while (*link) {
+			struct GBASIOLockstepEvent* event = *link;
+			if (event->type != type) {
+				link = &event->next;
+				continue;
+			}
+			*link = event->next;
+			event->next = player->freeList;
+			player->freeList = event;
+		}
+	}
+}
+
 static void GBASIOLockstepDriverFinishMultiplayer(struct GBASIODriver* driver, uint16_t data[4]) {
 	struct GBASIOLockstepDriver* lockstep = (struct GBASIOLockstepDriver*) driver;
 	struct GBASIOLockstepCoordinator* coordinator = lockstep->coordinator;
@@ -1222,6 +1247,13 @@ static void GBASIOLockstepDriverFinishMultiplayer(struct GBASIODriver* driver, u
 			if (player->playerId == 0 && coordinator->transferActive) {
 				mLOG(GBA_SIO, DEBUG, "FS stall: clearing stuck transferActive");
 				coordinator->transferActive = false;
+				/* Clear the whole round, not just the latch: the stale wait
+				 * mask would otherwise trip WaitOnPlayers in the _hardSync
+				 * below, and an un-run TRANSFER_START left in a peer's queue
+				 * would later ack the NEW barrier on that peer's behalf and
+				 * start a phantom transfer there (rounds then cross). */
+				coordinator->waiting = 0;
+				_dropQueuedEvents(coordinator, SIO_EV_TRANSFER_START);
 				GBASIOLockstepCoordinatorWakePlayers(coordinator);
 			}
 		} else {
@@ -1852,7 +1884,15 @@ void _lockstepEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) 
 			if (nextEvent <= 0) {
 				nextEvent = mTimingUntil(timing, &sio->completeEvent);
 			}
-		} else if (!player->queue || wasDetach) {
+		} else if (!player->queue || wasDetach || coordinator->cycle - GBASIOLockstepTime(player) <= 0) {
+			/* Also sleep when only FUTURE events are queued but this peer has
+			 * already reached the shared clock. Previously a peer holding a
+			 * not-yet-due event (e.g. another peer's MODE_SET reply stamped
+			 * slightly ahead) never slept: its next sync clamped to 4 cycles,
+			 * so it crawled forward 4 cycles per runLoop while the primary sat
+			 * asleep -- the frame loop then hit its step cap every frame and
+			 * the screens updated only every 15-30 s before locking up. The
+			 * primary's next tick wakes it, and the event stays queued. */
 			GBASIOLockstepPlayerSleep(player);
 			// XXX: Is there a better way to gain sync lock at the beginning?
 			if (nextEvent < 4) {
@@ -1994,19 +2034,103 @@ void GBASIOLockstepCoordinatorRecover(struct GBASIOLockstepCoordinator* coordina
 	}
 	mLOG(GBA_SIO, WARN, "Lockstep recovery: all %d players asleep (waiting=0x%X transferActive=%d) -- waking all players",
 	     asleep, (unsigned) coordinator->waiting, coordinator->transferActive ? 1 : 0);
+	_resyncLocked(coordinator);
+	MutexUnlock(&coordinator->mutex);
+}
+
+/* Shared recovery body (caller holds the mutex, and every attached core is
+ * idle between runLoop steps on the caller's thread).
+ *
+ * The old recovery only cleared the barrier and woke everyone. Each peer's
+ * event queue still held the abandoned round (TRANSFER_START, HARD_SYNC,
+ * MODE_SET) stamped in the old timeline, so after the wake the peers
+ * replayed it: stray acks against a fresh barrier, phantom transfers that
+ * completed with no data (the game saw FFFF), and future-stamped events that
+ * kept a peer spinning. Each recovery was a dice roll and the session
+ * eventually wedged for good. Rebuild a clean, consistent link instead, the
+ * same way DriverReset does for a single player:
+ *  - drop every queued event and stale dataReceived latch;
+ *  - realign every player's link clock to the primary's current time;
+ *  - re-derive each player's view of the others' SIO modes (the dropped
+ *    MODE_SET events carried it) so the SD "all ready" bit is correct;
+ *  - clear the barrier/transfer latch, wake everyone, and reschedule each
+ *    driver's sync event from the new clock.
+ * A transfer completion the game already saw start stays scheduled; it
+ * delivers "no data" (FFFF), which games treat as link static. */
+static void _resyncLocked(struct GBASIOLockstepCoordinator* coordinator) {
+	struct GBASIOLockstepPlayer* players[MAX_GBAS] = {0};
+	int n = 0;
+	int i, j;
+	for (i = 0; i < (int) coordinator->nAttached && i < MAX_GBAS; ++i) {
+		struct GBASIOLockstepPlayer* player = TableLookup(&coordinator->players, coordinator->attachedPlayers[i]);
+		if (player && player->driver && player->driver->d.p && player->driver->d.p->p) {
+			players[n++] = player;
+		}
+	}
 	coordinator->waiting = 0;
 	coordinator->transferActive = false;
 	coordinator->nextHardSync = HARD_SYNC_INTERVAL;
-	/* Wake EVERY attached player. WakePlayers deliberately skips the
-	 * primary (the master wakes itself via its own event in normal
-	 * operation); in this wedge the master's event will not fire until
-	 * something steps it, so recovery must clear its flag directly. */
-	for (i = 0; i < (int) coordinator->nAttached; ++i) {
-		struct GBASIOLockstepPlayer* player = TableLookup(&coordinator->players, coordinator->attachedPlayers[i]);
-		if (player) {
-			GBASIOLockstepPlayerWake(player);
+	if (!n) {
+		return;
+	}
+
+	struct GBASIOLockstepPlayer* primary = TableLookup(&coordinator->players, coordinator->attachedPlayers[0]);
+	if (primary && primary->driver && primary->driver->d.p && primary->driver->d.p->p) {
+		coordinator->cycle = GBASIOLockstepTime(primary);
+	}
+	for (i = 0; i < n; ++i) {
+		struct GBASIOLockstepPlayer* player = players[i];
+		struct mTiming* timing = &player->driver->d.p->p->timing;
+		_resetEventQueue(player);
+		player->dataReceived = false;
+		player->cycleOffset = mTimingCurrentTime(timing) - coordinator->cycle;
+	}
+	for (i = 0; i < n; ++i) {
+		for (j = 0; j < n; ++j) {
+			if (players[j]->playerId >= 0 && players[j]->playerId < MAX_GBAS) {
+				_setReady(coordinator, players[i], players[j]->playerId, players[j]->mode);
+			}
 		}
 	}
+	/* Wake EVERY attached player. WakePlayers deliberately skips the
+	 * primary (the master wakes itself via its own event in normal
+	 * operation); in a wedge the master's event will not fire until
+	 * something steps it, so recovery must clear its flag directly. */
+	for (i = 0; i < n; ++i) {
+		GBASIOLockstepPlayerWake(players[i]);
+	}
+	for (i = 0; i < n; ++i) {
+		struct GBASIOLockstepDriver* lockstep = players[i]->driver;
+		struct mTiming* timing = &lockstep->d.p->p->timing;
+		/* The primary owns the clock and ticks every LOCKSTEP_INTERVAL; peers
+		 * are now level with the clock, so their next check is immediate
+		 * (they park until the primary's tick wakes them). */
+		mTimingDeschedule(timing, &lockstep->event);
+		mTimingSchedule(timing, &lockstep->event, players[i]->playerId == 0 ? LOCKSTEP_INTERVAL : 4);
+	}
+}
+
+void GBASIOLockstepCoordinatorResync(struct GBASIOLockstepCoordinator* coordinator) {
+	/* Forced recovery for a wedge the all-asleep gate in Recover cannot see:
+	 * at least one player is awake but the link makes no real progress (the
+	 * embedder's frame loop keeps hitting its step cap). Single-threaded
+	 * embedders only: it reschedules every core's timing event. */
+	MutexLock(&coordinator->mutex);
+	if (coordinator->nAttached < 2) {
+		MutexUnlock(&coordinator->mutex);
+		return;
+	}
+	int asleep = 0;
+	int i;
+	for (i = 0; i < (int) coordinator->nAttached; ++i) {
+		struct GBASIOLockstepPlayer* player = TableLookup(&coordinator->players, coordinator->attachedPlayers[i]);
+		if (player && player->asleep) {
+			++asleep;
+		}
+	}
+	mLOG(GBA_SIO, WARN, "Lockstep resync: forcing link rebuild (%d/%d asleep, waiting=0x%X transferActive=%d)",
+	     asleep, (int) coordinator->nAttached, (unsigned) coordinator->waiting, coordinator->transferActive ? 1 : 0);
+	_resyncLocked(coordinator);
 	MutexUnlock(&coordinator->mutex);
 }
 
